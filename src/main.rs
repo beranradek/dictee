@@ -7,6 +7,7 @@ mod download;
 mod ipc;
 mod models;
 mod options;
+mod parakeet;
 mod qwen;
 mod rewrite;
 mod rewrite_api;
@@ -121,7 +122,6 @@ fn transcribe(file: &std::path::Path, rewrite: bool) -> Result<()> {
 
 fn list_models(download: Option<String>) -> Result<()> {
     let cfg = Config::load()?;
-    let root = cfg.models_path();
     if let Some(id) = download {
         let mut last = 0;
         let mut report = |done: u64, total: u64| {
@@ -132,23 +132,59 @@ fn list_models(download: Option<String>) -> Result<()> {
             }
         };
         if qwen::find(&id).is_ok() {
-            let mut q = cfg.qwen.clone();
-            q.model = id;
-            qwen::download_all(&root, &q, &mut report)?;
+            let mut with_model = cfg.clone();
+            with_model.qwen.model = id;
+            qwen::download_all(&with_model, &mut report)?;
+        } else if parakeet::find(&id).is_ok() {
+            parakeet::download(&cfg.parakeet_dir(&id), &id, &mut report)?;
         } else {
-            models::download(&root, &id, &mut report)?;
+            models::download(&cfg.whisper_dir(&id), &id, &mut report)?;
         }
         eprintln!("\ndone");
     }
     let state = |ready| if ready { "downloaded" } else { "-" };
-    println!("Models folder: {}", root.display());
+    // A model with its own folder (`model_dirs` in the config) shows that folder.
+    let own = |id: &str, dir: std::path::PathBuf| {
+        if cfg.model_dirs.get(id).is_some_and(|d| !d.trim().is_empty()) { format!("\tin {}", dir.display()) } else { String::new() }
+    };
+    println!("Models folder: {}", cfg.models_path().display());
+    let note = |engine: &str| {
+        let n = options::stt_engine_note(engine);
+        println!("  + {}\n  - {}", n.plus, n.minus);
+    };
     println!("Whisper (stt_engine = \"whisper\"):");
+    note("whisper");
     for m in models::MODELS {
-        println!("  {}\t{}\t{} MB\t{}", m.id, state(models::is_downloaded(&root, m.id)), m.size_mb(), m.label);
+        let dir = cfg.whisper_dir(m.id);
+        println!(
+            "  {}\t{}\t{} MB\t{} - {}{}",
+            m.id,
+            state(models::is_downloaded(&dir, m.id)),
+            m.size_mb(),
+            m.label,
+            m.note,
+            own(m.id, dir)
+        );
     }
     println!("Qwen3-ASR on llama.cpp (stt_engine = \"qwen\"):");
+    note("qwen");
     for m in qwen::MODELS {
-        println!("  {}\t{}\t{} MB\t{}", m.id, state(qwen::model_ready(&root, m.id)), m.total_mb(), m.label);
+        let dir = cfg.qwen_dir(m.id);
+        println!("  {}\t{}\t{} MB\t{} - {}{}", m.id, state(qwen::model_ready(&dir, m.id)), m.total_mb(), m.label, m.note, own(m.id, dir));
+    }
+    println!("Parakeet TDT on sherpa-onnx (stt_engine = \"parakeet\"):");
+    note("parakeet");
+    for m in parakeet::MODELS {
+        let dir = cfg.parakeet_dir(m.id);
+        println!(
+            "  {}\t{}\t{} MB\t{} - {}{}",
+            m.id,
+            state(parakeet::model_ready(&dir, m.id)),
+            m.total_mb(),
+            m.label,
+            m.note,
+            own(m.id, dir)
+        );
     }
     Ok(())
 }

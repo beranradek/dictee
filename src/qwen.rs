@@ -40,6 +40,8 @@ const SERVER_ENV: &[&str] = &[
 pub struct QwenModel {
     pub id: &'static str,
     pub label: &'static str,
+    /// Short advantage / disadvantage against the other models, shown in Settings and by `dictee models`
+    pub note: &'static str,
     pub model: RemoteFile,
     pub mmproj: RemoteFile,
     pub ram_gb: f32,
@@ -64,6 +66,7 @@ pub const MODELS: &[QwenModel] = &[
     QwenModel {
         id: "qwen3-0.6b-q8",
         label: "0.6B Q8 - small, fast",
+        note: "Fastest Qwen model, less accurate with names",
         model: file(
             "ggml-org/Qwen3-ASR-0.6B-GGUF",
             REV_0_6B,
@@ -83,6 +86,7 @@ pub const MODELS: &[QwenModel] = &[
     QwenModel {
         id: "qwen3-1.7b-q4",
         label: "1.7B Q4 - recommended",
+        note: "Good accuracy, about 4 s for one sentence on a CPU",
         model: file(
             REPO_1_7B_Q4,
             REV_1_7B_Q4,
@@ -102,6 +106,7 @@ pub const MODELS: &[QwenModel] = &[
     QwenModel {
         id: "qwen3-1.7b-q8",
         label: "1.7B Q8 - best quality",
+        note: "Best accuracy, slowest, needs the most RAM",
         model: file(
             "ggml-org/Qwen3-ASR-1.7B-GGUF",
             REV_1_7B_Q8,
@@ -146,11 +151,8 @@ pub fn find(id: &str) -> Result<&'static QwenModel> {
     MODELS.iter().find(|m| m.id == id).with_context(|| format!("unknown Qwen model '{id}'"))
 }
 
-// Paths. `root` is the configured models folder (`Config::models_path`).
-
-pub fn model_dir(root: &Path, id: &str) -> PathBuf {
-    root.join("qwen").join(id)
-}
+// Paths. `root` is the configured models folder (`Config::models_path`): the runtime is always there.
+// The model files are in `Config::qwen_dir`, which the user can set for each model.
 
 fn runtime_dir(root: &Path, device: &str) -> PathBuf {
     root.join("qwen").join("runtime").join(format!("{device}-{RUNTIME_VERSION}"))
@@ -171,21 +173,24 @@ pub fn server_binary(root: &Path, cfg: &QwenCfg) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub fn model_ready(root: &Path, id: &str) -> bool {
-    find(id).map(|m| m.model.is_in(&model_dir(root, id)) && m.mmproj.is_in(&model_dir(root, id))).unwrap_or(false)
+/// True when the model files are in `dir` (the folder of this model, see `Config::qwen_dir`).
+pub fn model_ready(dir: &Path, id: &str) -> bool {
+    find(id).map(|m| m.model.is_in(dir) && m.mmproj.is_in(dir)).unwrap_or(false)
 }
 
-pub fn ready(root: &Path, cfg: &QwenCfg) -> bool {
-    model_ready(root, &cfg.model) && server_binary(root, cfg).is_ok()
+/// True when the selected Qwen model and the server binary are there.
+pub fn ready(cfg: &Config) -> bool {
+    model_ready(&cfg.qwen_dir(&cfg.qwen.model), &cfg.qwen.model) && server_binary(&cfg.models_path(), &cfg.qwen).is_ok()
 }
 
 /// Downloads the runtime (unless the user set an own server path) and the model files.
 /// `progress` gets `(bytes_done, bytes_total)` over everything.
-pub fn download_all(root: &Path, cfg: &QwenCfg, mut progress: impl FnMut(u64, u64)) -> Result<()> {
+pub fn download_all(config: &Config, mut progress: impl FnMut(u64, u64)) -> Result<()> {
+    let (root, cfg) = (&config.models_path(), &config.qwen);
     let model = find(&cfg.model)?;
     let asset = runtime_asset(&cfg.device)?;
     let need_runtime = cfg.server_path.trim().is_empty() && !managed_binary(root, &cfg.device).is_file();
-    let dir = model_dir(root, model.id);
+    let dir = config.qwen_dir(model.id);
     let files: Vec<&RemoteFile> = [&model.model, &model.mmproj].into_iter().filter(|f| !f.is_in(&dir)).collect();
     let total = if need_runtime { asset.size } else { 0 } + files.iter().map(|f| f.size).sum::<u64>();
     let mut base = 0u64;
@@ -384,7 +389,15 @@ impl Server {
 
 fn signature(cfg: &Config) -> String {
     let q = &cfg.qwen;
-    format!("{}|{}|{}|{}|{}", q.model, q.device, q.server_path, threads(cfg), cfg.models_path().display())
+    format!(
+        "{}|{}|{}|{}|{}|{}",
+        q.model,
+        q.device,
+        q.server_path,
+        threads(cfg),
+        cfg.models_path().display(),
+        cfg.qwen_dir(&q.model).display()
+    )
 }
 
 fn threads(cfg: &Config) -> i32 {
@@ -395,11 +408,11 @@ fn start(cfg: &Config, signature: String, spawner: &Sender<SpawnRequest>) -> Res
     let q = &cfg.qwen;
     let root = cfg.models_path();
     let model = find(&q.model)?;
-    if !model_ready(&root, &q.model) {
+    let dir = cfg.qwen_dir(model.id);
+    if !model_ready(&dir, &q.model) {
         bail!("Qwen model '{}' is not downloaded - open Settings and download it", q.model);
     }
     let binary = server_binary(&root, q)?;
-    let dir = model_dir(&root, model.id);
     let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
     let key = random_key()?;
     // The key file lives in a private folder and is removed as soon as the server has read it.
@@ -574,7 +587,7 @@ mod tests {
             assert!(m.total_mb() > 100);
         }
         assert!(runtime_asset("cpu").is_ok() && runtime_asset("vulkan").is_ok() && runtime_asset("x").is_err());
-        assert!(!ready(Path::new("/nonexistent"), &QwenCfg::default()));
+        assert!(!ready(&Config { models_dir: "/nonexistent".into(), ..Config::default() }));
     }
 
     #[test]

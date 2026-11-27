@@ -3,10 +3,11 @@
 use crate::audio;
 use crate::config::Config;
 use crate::options::{self, Choice};
-use crate::{models, qwen};
+use crate::{models, parakeet, qwen};
 use adw::prelude::*;
 use libadwaita as adw;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 pub fn choices(list: &[Choice]) -> gtk::StringList {
@@ -35,12 +36,21 @@ pub struct Form {
     pub mic: adw::ComboRow,
     mic_ids: RefCell<Vec<String>>,
     pub stt_engine: adw::ComboRow,
+    /// Advantages and disadvantages of the selected speech engine
+    pub engine_note: adw::ActionRow,
     pub whisper_model: adw::ComboRow,
     pub qwen_model: adw::ComboRow,
     pub qwen_device: adw::ComboRow,
     pub qwen_server: adw::EntryRow,
     pub qwen_keep: adw::SpinRow,
+    pub parakeet_model: adw::ComboRow,
     pub models_dir: adw::EntryRow,
+    /// Own folder of the model that is selected now (empty = the models folder)
+    pub model_dir: adw::EntryRow,
+    /// Own folders of all models, as edited in this window
+    model_dirs: RefCell<BTreeMap<String, String>>,
+    /// Id of the model whose folder `model_dir` shows
+    shown_model: RefCell<String>,
     pub lang: adw::ComboRow,
     pub threads: adw::SpinRow,
     pub paste: adw::SwitchRow,
@@ -64,6 +74,7 @@ impl Form {
     pub fn new(cfg: &Config) -> Rc<Self> {
         let whisper_labels: Vec<Choice> = models::MODELS.iter().map(|m| Choice { id: m.id, label: m.label }).collect();
         let qwen_labels: Vec<Choice> = qwen::MODELS.iter().map(|m| Choice { id: m.id, label: m.label }).collect();
+        let parakeet_labels: Vec<Choice> = parakeet::MODELS.iter().map(|m| Choice { id: m.id, label: m.label }).collect();
         let lang_choices: Vec<Choice> = options::LANGUAGES.iter().map(|l| l.choice).collect();
         let f = Rc::new(Self {
             shortcut: entry("Suggested shortcut, e.g. CTRL+SHIFT+h (system settings decide the active one)"),
@@ -71,12 +82,17 @@ impl Form {
             mic: adw::ComboRow::builder().title("Microphone").build(),
             mic_ids: RefCell::default(),
             stt_engine: combo("Speech engine", options::STT_ENGINES),
+            engine_note: adw::ActionRow::builder().title("Advantages and disadvantages").subtitle_lines(0).build(),
             whisper_model: combo("Whisper model", &whisper_labels),
             qwen_model: combo("Qwen3-ASR model", &qwen_labels),
             qwen_device: combo("Run on", options::DEVICES),
             qwen_server: entry("Own llama-server path (empty = managed download)"),
             qwen_keep: adw::SpinRow::with_range(0.0, 3600.0, 30.0),
-            models_dir: entry("Models folder (empty = default)"),
+            parakeet_model: combo("Parakeet model", &parakeet_labels),
+            models_dir: entry("Models folder for all models (empty = default)"),
+            model_dir: entry("Own folder of the selected model (empty = models folder)"),
+            model_dirs: RefCell::default(),
+            shown_model: RefCell::default(),
             lang: combo("Language", &lang_choices),
             threads: adw::SpinRow::with_range(1.0, 64.0, 1.0),
             paste: switch("Paste automatically", "Needs ydotoold and access to /dev/uinput. Off = copy only, paste yourself"),
@@ -115,7 +131,12 @@ impl Form {
         self.qwen_device.set_selected(options::index_of(options::DEVICES, &cfg.qwen.device) as u32);
         self.qwen_server.set_text(&cfg.qwen.server_path);
         self.qwen_keep.set_value(cfg.qwen.keep_alive_secs as f64);
+        self.parakeet_model.set_selected(parakeet::MODELS.iter().position(|m| m.id == cfg.parakeet.model).unwrap_or(0) as u32);
         self.models_dir.set_text(&cfg.models_dir);
+        // Trimmed like every other text row, so that showing a model never counts as a change of its folder.
+        *self.model_dirs.borrow_mut() = cfg.model_dirs.iter().map(|(id, dir)| (id.clone(), dir.trim().to_string())).collect();
+        self.shown_model.borrow_mut().clear();
+        self.show_model_dir();
         self.lang.set_selected(options::LANGUAGES.iter().position(|l| l.choice.id == cfg.language).unwrap_or(0) as u32);
         self.threads.set_value(cfg.threads as f64);
         self.paste.set_active(cfg.auto_paste);
@@ -134,7 +155,48 @@ impl Form {
         // change the user makes counts as a change and untouched file values are never rewritten.
         let shown = self.snapshot();
         *self.baseline.borrow_mut() = shown;
-        self.refresh(&cfg.models_path());
+        self.refresh(&cfg.clone());
+    }
+
+    /// Id of the model that the selected engine uses, as the widgets show it.
+    fn current_model_id(&self) -> &'static str {
+        match pick(options::STT_ENGINES, &self.stt_engine) {
+            "qwen" => qwen::MODELS[self.qwen_model.selected() as usize].id,
+            "parakeet" => parakeet::MODELS[self.parakeet_model.selected() as usize].id,
+            _ => models::MODELS[self.whisper_model.selected() as usize].id,
+        }
+    }
+
+    /// Keeps the folder text of the model that the folder row shows.
+    fn store_model_dir(&self) {
+        let id = self.shown_model.borrow().clone();
+        if id.is_empty() {
+            return;
+        }
+        let text = self.model_dir.text().trim().to_string();
+        let mut dirs = self.model_dirs.borrow_mut();
+        // An empty value stays in the map when there was one: the file must be told that the folder was removed.
+        if !text.is_empty() || dirs.contains_key(&id) {
+            dirs.insert(id, text);
+        }
+    }
+
+    /// Makes the folder row show the model that is selected now. Call it after the engine or model selection changed.
+    pub fn show_model_dir(&self) {
+        self.store_model_dir();
+        let id = self.current_model_id();
+        let text = self.model_dirs.borrow().get(id).cloned().unwrap_or_default();
+        *self.shown_model.borrow_mut() = id.to_string();
+        let was_busy = self.busy.replace(true);
+        self.model_dir.set_title(&format!("Own folder of model \"{id}\" (empty = models folder)"));
+        self.model_dir.set_text(&text);
+        self.busy.set(was_busy);
+    }
+
+    /// Sets the own folder of the selected model ("use existing copy").
+    pub fn set_model_dir(&self, dir: &str) {
+        self.show_model_dir();
+        self.model_dir.set_text(dir); // not busy: this is a change by the user and gets saved
     }
 
     /// Writes the widget values into `c` (settings without a widget stay as they are).
@@ -149,7 +211,10 @@ impl Form {
         c.qwen.device = pick(options::DEVICES, &self.qwen_device).to_string();
         c.qwen.server_path = text(&self.qwen_server);
         c.qwen.keep_alive_secs = self.qwen_keep.value() as u64;
+        c.parakeet.model = parakeet::MODELS[self.parakeet_model.selected() as usize].id.to_string();
         c.models_dir = text(&self.models_dir);
+        self.store_model_dir();
+        c.model_dirs = self.model_dirs.borrow().clone();
         c.language = options::LANGUAGES[self.lang.selected() as usize].choice.id.to_string();
         c.threads = self.threads.value() as i32;
         c.auto_paste = self.paste.is_active();
@@ -183,41 +248,57 @@ impl Form {
         *self.baseline.borrow_mut() = saved;
     }
 
-    /// Updates which rows are shown and the size / download hints, for the models folder the widgets name.
+    /// Updates which rows are shown and the size / download hints, for the folders the widgets name.
     pub fn refresh_view(&self) {
-        self.refresh(&self.snapshot().models_path());
+        self.refresh(&self.snapshot());
     }
 
-    /// Shows only the rows of the selected engines and updates the size / download hints.
-    pub fn refresh(&self, models_root: &std::path::Path) {
-        let qwen_on = pick(options::STT_ENGINES, &self.stt_engine) == "qwen";
-        self.whisper_model.set_visible(!qwen_on);
+    /// Shows only the rows of the selected engines and updates the notes and the size / download hints.
+    pub fn refresh(&self, cfg: &Config) {
+        let engine = pick(options::STT_ENGINES, &self.stt_engine);
+        self.threads.set_subtitle(if engine == "parakeet" { "Parakeet uses 4 of them at most: more threads make it slower" } else { "" });
+        self.whisper_model.set_visible(engine == "whisper");
         for row in [
             self.qwen_model.upcast_ref::<gtk::Widget>(),
             self.qwen_device.upcast_ref(),
             self.qwen_server.upcast_ref(),
             self.qwen_keep.upcast_ref(),
         ] {
-            row.set_visible(qwen_on);
+            row.set_visible(engine == "qwen");
         }
+        self.parakeet_model.set_visible(engine == "parakeet");
+        // Parakeet detects the language itself.
+        self.lang.set_sensitive(engine != "parakeet");
+        self.lang.set_subtitle(if engine == "parakeet" { "Not used by Parakeet: it detects the language itself" } else { "" });
         let api = pick(options::REWRITE_ENGINES, &self.rw_engine) == "openai";
         for row in [&self.rw_url, &self.rw_key_env, &self.rw_key_file] {
             row.set_visible(api);
         }
         let state = |ready| if ready { "ready" } else { "not downloaded" };
+        // The size hints stay short: a long subtitle would squeeze the selected value of the row.
         let m = &models::MODELS[self.whisper_model.selected() as usize];
-        self.whisper_model.set_subtitle(&format!(
-            "{} MB, {} - runs locally, no data leaves this computer",
-            m.size_mb(),
-            state(models::is_downloaded(models_root, m.id))
-        ));
+        self.whisper_model.set_subtitle(&format!("{} MB, {}", m.size_mb(), state(models::is_downloaded(&cfg.whisper_dir(m.id), m.id))));
         let q = &qwen::MODELS[self.qwen_model.selected() as usize];
         self.qwen_model.set_subtitle(&format!(
-            "{} MB, about {} GB RAM, {} - local llama.cpp server",
+            "{} MB, about {} GB RAM, {}",
             q.total_mb(),
             q.ram_gb,
-            state(qwen::model_ready(models_root, q.id))
+            state(qwen::model_ready(&cfg.qwen_dir(q.id), q.id))
         ));
+        let p = &parakeet::MODELS[self.parakeet_model.selected() as usize];
+        self.parakeet_model.set_subtitle(&format!(
+            "{} MB, about {} GB RAM, {}",
+            p.total_mb(),
+            p.ram_gb,
+            state(parakeet::model_ready(&cfg.parakeet_dir(p.id), p.id))
+        ));
+        // Advantages and disadvantages of the engine, and what is special about the selected model.
+        let model_note = match engine {
+            "qwen" => q.note,
+            "parakeet" => p.note,
+            _ => m.note,
+        };
+        self.engine_note.set_subtitle(&format!("{}\nSelected model: {model_note}.", options::stt_engine_note(engine).text()));
     }
 
     /// Fills the microphone list from PipeWire; keeps `current` selectable even when it is not connected.

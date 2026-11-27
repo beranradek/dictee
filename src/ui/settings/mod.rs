@@ -148,16 +148,43 @@ fn run_mic_test(recorder: Recorder, btn: &gtk::Button, level: &gtk::LevelBar) {
 fn speech_group(form: &Form, downloads: &Downloads) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder().title("Speech recognition").build();
     group.add(&form.stt_engine);
+    group.add(&form.engine_note);
     group.add(&form.whisper_model);
     group.add(&form.qwen_model);
     group.add(&form.qwen_device);
     group.add(&form.qwen_server);
     group.add(&form.qwen_keep);
-    group.add(&form.models_dir);
+    group.add(&form.parakeet_model);
     group.add(&downloads.row);
+    add_folder_button(&form.model_dir);
+    add_folder_button(&form.models_dir);
+    group.add(&form.model_dir);
+    group.add(&form.models_dir);
     group.add(&form.lang);
     group.add(&form.threads);
     group
+}
+
+/// Adds a "choose folder" button to a folder entry row.
+fn add_folder_button(row: &adw::EntryRow) {
+    let choose = gtk::Button::builder().icon_name("folder-open-symbolic").valign(gtk::Align::Center).tooltip_text("Choose folder").build();
+    choose.add_css_class("flat");
+    let target = row.clone();
+    choose.connect_clicked(move |btn| {
+        let dialog = gtk::FileDialog::builder().title("Choose folder").modal(true).build();
+        let start = crate::config::expand_dir(&target.text());
+        if start.is_dir() {
+            dialog.set_initial_folder(Some(&gtk::gio::File::for_path(start)));
+        }
+        let window = btn.root().and_downcast::<gtk::Window>();
+        let target = target.clone();
+        dialog.select_folder(window.as_ref(), gtk::gio::Cancellable::NONE, move |result| {
+            if let Some(path) = result.ok().and_then(|folder| folder.path()) {
+                target.set_text(&path.display().to_string());
+            }
+        });
+    });
+    row.add_suffix(&choose);
 }
 
 fn output_group(form: &Form) -> adw::PreferencesGroup {
@@ -266,6 +293,16 @@ fn wire_autosave(form: &Rc<Form>, saver: &Rc<Saver>, downloads: &Rc<Downloads>, 
             }
         }))
     };
+    // The engine or model selection changed: the folder row must show the folder of the new model first.
+    let model_selected = {
+        let (downloads, form) = (downloads.clone(), form.clone());
+        changed(Rc::new(move || {
+            if !form.busy.get() {
+                form.show_model_dir();
+                downloads.update();
+            }
+        }))
+    };
     let refresh_view = {
         let form = form.clone();
         changed(Rc::new(move || {
@@ -280,9 +317,13 @@ fn wire_autosave(form: &Rc<Form>, saver: &Rc<Saver>, downloads: &Rc<Downloads>, 
         let f = plain.clone();
         row.connect_selected_notify(move |_| f());
     }
-    for row in [&form.stt_engine, &form.whisper_model, &form.qwen_model, &form.qwen_device] {
-        let f = refresh_downloads.clone();
+    for row in [&form.stt_engine, &form.whisper_model, &form.qwen_model, &form.parakeet_model] {
+        let f = model_selected.clone();
         row.connect_selected_notify(move |_| f());
+    }
+    {
+        let f = refresh_downloads.clone();
+        form.qwen_device.connect_selected_notify(move |_| f());
     }
     {
         // The rewrite engine only changes which rows are shown.
@@ -293,7 +334,7 @@ fn wire_autosave(form: &Rc<Form>, saver: &Rc<Saver>, downloads: &Rc<Downloads>, 
         let f = plain.clone();
         row.connect_active_notify(move |_| f());
     }
-    for row in [&form.qwen_server, &form.models_dir] {
+    for row in [&form.qwen_server, &form.models_dir, &form.model_dir] {
         let f = refresh_downloads.clone();
         row.connect_changed(move |_| f());
     }

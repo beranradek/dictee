@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # End-to-end test with its own daemon and config (your settings and running daemon are not touched).
 # Plays synthesized speech (espeak-ng WAVs) through a virtual PipeWire microphone and checks the clipboard (which it overwrites).
-# Covers Whisper, Qwen3-ASR (llama.cpp) and the rewrite engines.
+# Covers Whisper, Qwen3-ASR (llama.cpp), Parakeet (sherpa-onnx) and the rewrite engines.
 # Needs the models in your models folder (so it cannot run in CI): downloaded models (whisper "small", qwen3-1.7b-q4), pw-loopback, pw-play, wl-paste, python3.
 # Optional: claude and codex CLIs (E2E_SKIP_CLAUDE=1 / E2E_SKIP_CODEX=1 to skip). DICTEE_BIN overrides the binary,
-# DICTEE_MODELS_DIR the models folder. Do not copy anything while it runs.
+# DICTEE_MODELS_DIR the models folder. DICTEE_PARAKEET_DIR the folder of the Parakeet model (default: under the models folder;
+# the Parakeet check is skipped when the model is not there). Do not copy anything while it runs.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 BIN=${DICTEE_BIN:-$HERE/../target/release/dictee}
 AUDIO=$HERE/audio
 MODELS=${DICTEE_MODELS_DIR:-$HOME/.local/share/dictee/models}
+PARAKEET=${DICTEE_PARAKEET_DIR:-$MODELS/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8}
 TMP=$(mktemp -d)
 export DICTEE_CONFIG=$TMP/config.toml DICTEE_SOCKET=$TMP/dictee.sock DICTEE_NO_PORTAL=1
 cfg=$DICTEE_CONFIG
@@ -31,6 +33,8 @@ keep_alive_secs = 120
 engine = "none"
 base_url = "http://localhost:4999/v1"
 model = ""
+[model_dirs]
+"parakeet-tdt-v3" = "$PARAKEET"
 CFG
 
 pw-loopback -m '[FL FR]' --capture-props='media.class=Audio/Sink node.name=dictee-test-sink' \
@@ -64,6 +68,13 @@ setkey stt_engine qwen; setkey language en
 check qwen-en en_plain.wav 'keycloak.*kubernetes.*deployment'
 setkey language cs
 check qwen-cs cs_plain.wav 'administr'
+
+if [ -f "$PARAKEET/encoder.int8.onnx" ]; then
+  setkey stt_engine parakeet; setkey language auto
+  check parakeet-en en_plain.wav 'kubernetes.*deployment'   # the espeak Czech voice is too unclear for its language detection
+else
+  echo "SKIP parakeet-en: no model in $PARAKEET"
+fi
 
 setkey stt_engine whisper; setkey language auto
 setrw engine openai; setrw model fake-model

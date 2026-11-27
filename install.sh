@@ -19,6 +19,20 @@ cargo build --release
 bin="$HOME/.local/bin/dictee"
 install -Dm755 target/release/dictee "$bin"
 
+# Shared libraries of the Parakeet engine (sherpa-onnx, ONNX Runtime). The binary looks for them in ../lib/dictee (see build.rs).
+lib="$HOME/.local/lib/dictee"
+mkdir -p "$lib"
+found=0
+for so in target/release/*.so*; do
+  [ -f "$so" ] || continue
+  install -m644 "$so" "$lib/"
+  found=1
+done
+if [ "$found" = 0 ]; then
+  echo "Build problem: the sherpa-onnx libraries are not in target/release. Run 'cargo clean -p sherpa-onnx-sys' and this script again."
+  exit 1
+fi
+
 # The template has @BIN@; a path with spaces or special characters is quoted for the Exec line.
 quoted="\"$bin\""
 template=$(<data/cz.etnetera.Dictee.desktop)

@@ -1,8 +1,9 @@
-//! Speech-to-text engines behind one entry point: Whisper (whisper.cpp, in process) and Qwen3-ASR (llama.cpp server).
+//! Speech-to-text engines behind one entry point: Whisper (whisper.cpp, in process), Qwen3-ASR (llama.cpp server) and
+//! Parakeet TDT (sherpa-onnx, in process).
 
 use crate::audio::SAMPLE_RATE;
 use crate::config::Config;
-use crate::{models, qwen};
+use crate::{models, parakeet, qwen};
 use anyhow::{Context, Result, bail};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
@@ -28,17 +29,30 @@ pub trait Transcribe {
 pub struct Stt {
     whisper: Option<(String, WhisperContext)>,
     qwen: Option<qwen::Server>,
+    parakeet: parakeet::Engine,
 }
 
 impl Stt {
+    /// Frees the in-process models of the engines that are not selected: after a switch they would only hold memory.
+    /// (The Qwen server stops by itself after its keep-alive time.)
+    fn release_other_engines(&mut self, cfg: &Config) {
+        if cfg.stt_engine != "whisper" {
+            self.whisper = None;
+        }
+        if cfg.stt_engine != "parakeet" {
+            self.parakeet.unload();
+        }
+    }
+
     fn qwen(&mut self) -> &qwen::Server {
         self.qwen.get_or_insert_with(qwen::Server::new)
     }
 
     fn whisper(&mut self, cfg: &Config) -> Result<&WhisperContext> {
-        let key = format!("{}|{}", cfg.models_path().display(), cfg.model);
+        let dir = cfg.whisper_dir(&cfg.model);
+        let key = format!("{}|{}", dir.display(), cfg.model);
         if self.whisper.as_ref().map(|(k, _)| k.as_str()) != Some(key.as_str()) {
-            let path = models::path(&cfg.models_path(), &cfg.model)?;
+            let path = models::path(&dir, &cfg.model)?;
             if !path.is_file() {
                 bail!("model '{}' is not downloaded - open Settings and download it", cfg.model);
             }
@@ -78,13 +92,21 @@ impl Transcribe for Stt {
         if (samples.len() as f32) < SAMPLE_RATE as f32 * MIN_SECONDS || is_silent(samples) {
             return Ok(String::new()); // models invent text for silence, so do not ask them
         }
-        let raw = if cfg.stt_engine == "qwen" { self.qwen().transcribe(cfg, samples)? } else { self.run_whisper(cfg, samples)? };
+        self.release_other_engines(cfg);
+        let raw = match cfg.stt_engine.as_str() {
+            "qwen" => self.qwen().transcribe(cfg, samples)?,
+            "parakeet" => self.parakeet.transcribe(cfg, samples)?,
+            _ => self.run_whisper(cfg, samples)?,
+        };
         Ok(clean_text(&raw))
     }
 
     fn prewarm(&mut self, cfg: &Config) {
-        if cfg.stt_engine == "qwen" {
-            self.qwen().prewarm(cfg.clone());
+        self.release_other_engines(cfg);
+        match cfg.stt_engine.as_str() {
+            "qwen" => self.qwen().prewarm(cfg.clone()),
+            "parakeet" => self.parakeet.prewarm(cfg.clone()),
+            _ => {}
         }
     }
 

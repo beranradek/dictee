@@ -3,6 +3,7 @@
 use crate::options;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -59,15 +60,44 @@ impl Default for QwenCfg {
     }
 }
 
+/// Settings for Parakeet TDT running in process on sherpa-onnx.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct ParakeetCfg {
+    /// Model id from `parakeet::MODELS`
+    pub model: String,
+    /// Threads for the model; 0 = automatic (the CPU thread setting, but 4 at most: more threads make it slower)
+    pub threads: i32,
+}
+
+impl Default for ParakeetCfg {
+    fn default() -> Self {
+        Self { model: "parakeet-tdt-v3".into(), threads: 0 }
+    }
+}
+
+/// Expands a leading `~/` of a folder the user typed.
+pub fn expand_dir(text: &str) -> PathBuf {
+    let text = text.trim();
+    match text.strip_prefix("~/") {
+        Some(rest) => dirs::home_dir().unwrap_or_default().join(rest),
+        None if text == "~" => dirs::home_dir().unwrap_or_default(),
+        None => PathBuf::from(text),
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Config {
     /// PipeWire node name of the microphone; empty = system default
     pub mic: String,
-    /// Speech engine: "whisper" (whisper.cpp) or "qwen" (Qwen3-ASR on llama.cpp)
+    /// Speech engine: "whisper" (whisper.cpp), "qwen" (Qwen3-ASR on llama.cpp) or "parakeet" (Parakeet TDT on sherpa-onnx)
     pub stt_engine: String,
-    /// Folder for downloaded models; empty = `~/.local/share/dictee/models`
+    /// Default folder for downloaded models; empty = `~/.local/share/dictee/models`
     pub models_dir: String,
+    /// Own folder for single models: model id -> folder that holds the files of that model. Overrides `models_dir` for it.
+    /// An empty value means no override.
+    pub model_dirs: BTreeMap<String, String>,
     /// Model id from `models::MODELS`
     pub model: String,
     /// "auto", "cs" or "en"
@@ -85,6 +115,7 @@ pub struct Config {
     /// Show the floating bubble while dictating (it takes keyboard focus on GNOME Wayland while visible)
     pub show_bubble: bool,
     pub qwen: QwenCfg,
+    pub parakeet: ParakeetCfg,
     pub rewrite: RewriteCfg,
     /// Known names and phrases, given to the STT model and the rewrite LLM
     pub phrases: Vec<String>,
@@ -97,6 +128,7 @@ impl Default for Config {
             mic: String::new(),
             stt_engine: "whisper".into(),
             models_dir: String::new(),
+            model_dirs: BTreeMap::new(),
             model: "small".into(),
             language: "auto".into(),
             threads,
@@ -107,6 +139,7 @@ impl Default for Config {
             notify: true,
             show_bubble: true,
             qwen: QwenCfg::default(),
+            parakeet: ParakeetCfg::default(),
             rewrite: RewriteCfg::default(),
             phrases: [
                 "Claude Code",
@@ -137,9 +170,48 @@ impl Config {
         if configured.is_empty() {
             return dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("dictee").join("models");
         }
-        match configured.strip_prefix("~/") {
-            Some(rest) => dirs::home_dir().unwrap_or_default().join(rest),
-            None => PathBuf::from(configured),
+        expand_dir(configured)
+    }
+
+    /// The user's own folder for one model, when one is set.
+    fn own_model_dir(&self, id: &str) -> Option<PathBuf> {
+        self.model_dirs.get(id).map(|d| d.trim()).filter(|d| !d.is_empty()).map(expand_dir)
+    }
+
+    /// Folder that holds the file of a Whisper model.
+    pub fn whisper_dir(&self, id: &str) -> PathBuf {
+        self.own_model_dir(id).unwrap_or_else(|| self.models_path())
+    }
+
+    /// Folder that holds the files of a Qwen3-ASR model (the llama.cpp runtime always stays under the models folder).
+    pub fn qwen_dir(&self, id: &str) -> PathBuf {
+        self.own_model_dir(id).unwrap_or_else(|| self.models_path().join("qwen").join(id))
+    }
+
+    /// Folder that holds the files of a Parakeet model.
+    pub fn parakeet_dir(&self, id: &str) -> PathBuf {
+        self.own_model_dir(id).unwrap_or_else(|| {
+            let name = crate::parakeet::find(id).map_or(id, |m| m.dir_name);
+            self.models_path().join(name)
+        })
+    }
+
+    /// Id of the model that the selected speech engine uses.
+    pub fn selected_model(&self) -> &str {
+        match self.stt_engine.as_str() {
+            "qwen" => &self.qwen.model,
+            "parakeet" => &self.parakeet.model,
+            _ => &self.model,
+        }
+    }
+
+    /// Folder of the model that the selected speech engine uses.
+    pub fn selected_model_dir(&self) -> PathBuf {
+        let id = self.selected_model();
+        match self.stt_engine.as_str() {
+            "qwen" => self.qwen_dir(id),
+            "parakeet" => self.parakeet_dir(id),
+            _ => self.whisper_dir(id),
         }
     }
 
@@ -163,6 +235,24 @@ impl Config {
         check(options::contains(options::DEVICES, &self.qwen.device), "qwen.device", &self.qwen.device, options::DEVICES)?;
         crate::models::find(&self.model)?;
         crate::qwen::find(&self.qwen.model)?;
+        crate::parakeet::find(&self.parakeet.model)?;
+        let absolute = |name: &str, dir: &str| -> Result<()> {
+            // A relative folder would mean a different place for the settings window, the daemon and the CLI.
+            if !dir.trim().is_empty() && !expand_dir(dir).is_absolute() {
+                bail!("invalid {name} '{}': use an absolute folder (or one that starts with ~/)", dir.trim());
+            }
+            Ok(())
+        };
+        absolute("models_dir", &self.models_dir)?;
+        for (id, dir) in &self.model_dirs {
+            absolute(&format!("model_dirs entry '{id}'"), dir)?;
+        }
+        for id in self.model_dirs.keys() {
+            let known = crate::models::find(id).is_ok() || crate::qwen::find(id).is_ok() || crate::parakeet::find(id).is_ok();
+            if !known {
+                bail!("invalid model_dirs entry '{id}': no model has this id (see `dictee models`)");
+            }
+        }
         if options::language(&self.language).is_none() {
             let list: Vec<&str> = options::LANGUAGES.iter().map(|l| l.choice.id).collect();
             bail!("invalid language '{}' (allowed: {})", self.language, list.join(", "));
@@ -190,6 +280,7 @@ impl Config {
                 let mut cfg: Self = toml::from_str(&text).with_context(|| format!("invalid config {}", path.display()))?;
                 cfg.threads = cfg.threads.clamp(1, 64);
                 cfg.qwen.threads = cfg.qwen.threads.clamp(0, 64);
+                cfg.parakeet.threads = cfg.parakeet.threads.clamp(0, 64);
                 cfg.rewrite.timeout_secs = cfg.rewrite.timeout_secs.clamp(5, 3600); // a huge value would overflow the deadline
                 cfg.qwen.keep_alive_secs = cfg.qwen.keep_alive_secs.min(24 * 3600);
                 cfg.validate().with_context(|| format!("invalid config {}", path.display()))?;
@@ -283,6 +374,77 @@ mod tests {
         assert_eq!(cfg.models_path(), PathBuf::from("/mnt/data/models"));
         cfg.models_dir = "~/m".into();
         assert!(!cfg.models_path().starts_with("~") && cfg.models_path().ends_with("m"));
+    }
+
+    #[test]
+    fn a_model_can_have_its_own_folder() {
+        let mut cfg = Config { models_dir: "/data/models".into(), ..Config::default() };
+        assert_eq!(cfg.whisper_dir("small"), PathBuf::from("/data/models"));
+        assert_eq!(cfg.qwen_dir("qwen3-1.7b-q4"), PathBuf::from("/data/models/qwen/qwen3-1.7b-q4"));
+        assert_eq!(cfg.parakeet_dir("parakeet-tdt-v3"), PathBuf::from("/data/models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"));
+
+        cfg.model_dirs.insert("parakeet-tdt-v3".into(), "/shared/parakeet".into());
+        cfg.model_dirs.insert("small".into(), " ~/whisper ".into());
+        cfg.model_dirs.insert("qwen3-1.7b-q4".into(), "  ".into());
+        assert_eq!(cfg.parakeet_dir("parakeet-tdt-v3"), PathBuf::from("/shared/parakeet"));
+        assert!(cfg.whisper_dir("small").ends_with("whisper") && !cfg.whisper_dir("small").starts_with("~"));
+        assert_eq!(cfg.whisper_dir("tiny"), PathBuf::from("/data/models"), "other models keep the default folder");
+        assert_eq!(cfg.qwen_dir("qwen3-1.7b-q4"), PathBuf::from("/data/models/qwen/qwen3-1.7b-q4"), "an empty entry is no override");
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn relative_folders_are_rejected() {
+        let mut cfg = Config { models_dir: "models".into(), ..Config::default() };
+        assert!(cfg.validate().unwrap_err().to_string().contains("models_dir"));
+        cfg.models_dir = "~/models".into();
+        cfg.validate().unwrap();
+        cfg.model_dirs.insert("small".into(), "whisper/small".into());
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("model_dirs") && err.contains("small") && err.contains("absolute"), "{err}");
+        cfg.model_dirs.insert("small".into(), "  ".into());
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn selected_model_follows_the_engine() {
+        let mut cfg = Config { models_dir: "/m".into(), ..Config::default() };
+        assert_eq!((cfg.selected_model(), cfg.selected_model_dir()), ("small", PathBuf::from("/m")));
+        cfg.stt_engine = "qwen".into();
+        assert_eq!((cfg.selected_model(), cfg.selected_model_dir()), ("qwen3-1.7b-q4", PathBuf::from("/m/qwen/qwen3-1.7b-q4")));
+        cfg.stt_engine = "parakeet".into();
+        assert_eq!(cfg.selected_model(), "parakeet-tdt-v3");
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn model_dirs_are_stored_and_unknown_ids_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.toml");
+        let mut cfg = Config { stt_engine: "parakeet".into(), ..Config::default() };
+        cfg.model_dirs.insert("parakeet-tdt-v3".into(), "/shared/parakeet".into());
+        cfg.save_to(&path).unwrap();
+        assert_eq!(Config::load_from(&path).unwrap(), cfg);
+
+        std::fs::write(&path, "[model_dirs]\n\"no-such-model\" = \"/x\"\n").unwrap();
+        assert!(format!("{:#}", Config::load_from(&path).unwrap_err()).contains("model_dirs"));
+        std::fs::write(&path, "[parakeet]\nmodel = \"nope\"\n").unwrap();
+        assert!(Config::load_from(&path).is_err());
+    }
+
+    #[test]
+    fn merge_keeps_and_changes_single_model_folders() {
+        let mut before = Config::default();
+        before.model_dirs.insert("small".into(), "/a".into());
+        let mut after = before.clone();
+        after.model_dirs.insert("parakeet-tdt-v3".into(), "/p".into());
+        after.model_dirs.insert("small".into(), String::new()); // cleared in the settings window
+        let mut target = before.clone();
+        target.model_dirs.insert("tiny".into(), "/hand-edit".into());
+        let merged = Config::merge_changes(&before, &after, &target).unwrap();
+        assert_eq!(merged.model_dirs.get("parakeet-tdt-v3").map(String::as_str), Some("/p"));
+        assert_eq!(merged.model_dirs.get("tiny").map(String::as_str), Some("/hand-edit"));
+        assert_eq!(merged.whisper_dir("small"), merged.models_path(), "a cleared folder falls back to the default");
     }
 
     #[test]
