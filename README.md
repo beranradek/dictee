@@ -55,7 +55,7 @@ Config: `~/.config/dictee/config.toml`.
 
   ```toml
   [model_dirs]
-  "parakeet-tdt-v3" = "~/.personal-assistant/data/models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
+  "parakeet-tdt-v3" = "~/models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
   "turbo" = "/mnt/data/whisper"
   ```
 
@@ -64,8 +64,8 @@ Config: `~/.config/dictee/config.toml`.
   Folders must be absolute or start with `~/`. The llama.cpp runtime of Qwen always stays in the models folder.
 - **Parakeet threads:** it uses the "CPU threads" setting, but 4 at most, because more threads make it slower. To set another
   number: `[parakeet] threads = 6` in the config file.
-- **Shared Parakeet model:** the Parakeet files are the same as the ones the personal assistant avatar uses. When Settings finds
-  that copy, the button "Use existing copy" sets its folder and no second download is necessary.
+- **Model files that you already have:** when the files of a model are already on the disk (for example the unpacked sherpa-onnx
+  archive of the Parakeet model), set that folder as the own folder of the model. No second download is necessary.
 
 ## How it behaves
 

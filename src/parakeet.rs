@@ -5,7 +5,7 @@ use crate::config::Config;
 use crate::download::RemoteFile;
 use anyhow::{Context, Result, bail};
 use sherpa_onnx::{OfflineModelConfig, OfflineRecognizer, OfflineRecognizerConfig, OfflineTransducerModelConfig};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 pub struct ParakeetModel {
@@ -13,8 +13,8 @@ pub struct ParakeetModel {
     pub label: &'static str,
     /// Short advantage / disadvantage, shown in Settings and by `dictee models`
     pub note: &'static str,
-    /// Folder name under the models folder. It is the name of the sherpa-onnx release archive, so a folder unpacked by another
-    /// program (for example the personal assistant avatar) can be used as it is.
+    /// Folder name under the models folder. It is the name of the sherpa-onnx release archive, so an unpacked archive can be
+    /// used as it is.
     pub dir_name: &'static str,
     pub encoder: RemoteFile,
     pub decoder: RemoteFile,
@@ -163,13 +163,6 @@ impl Engine {
         recognizer.decode(&stream);
         Ok(stream.get_result().map(|r| r.text).unwrap_or_default())
     }
-}
-
-/// Folder of a model that another program already downloaded, when it is complete (offered in Settings as a shortcut).
-pub fn find_shared(id: &str) -> Option<PathBuf> {
-    let model = find(id).ok()?;
-    let candidate = dirs::home_dir()?.join(".personal-assistant").join("data").join("models").join(model.dir_name);
-    model_ready(&candidate, id).then_some(candidate)
 }
 
 #[cfg(test)]

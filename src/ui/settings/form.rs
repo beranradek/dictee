@@ -193,12 +193,6 @@ impl Form {
         self.busy.set(was_busy);
     }
 
-    /// Sets the own folder of the selected model ("use existing copy").
-    pub fn set_model_dir(&self, dir: &str) {
-        self.show_model_dir();
-        self.model_dir.set_text(dir); // not busy: this is a change by the user and gets saved
-    }
-
     /// Writes the widget values into `c` (settings without a widget stay as they are).
     pub fn apply(&self, c: &mut Config) {
         let text = |row: &adw::EntryRow| row.text().trim().to_string();

@@ -5,7 +5,7 @@ use super::{button, toast};
 use crate::{models, parakeet, qwen};
 use adw::prelude::*;
 use libadwaita as adw;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::Duration;
@@ -21,9 +21,6 @@ pub struct Downloads {
     toasts: adw::ToastOverlay,
     pub row: adw::ActionRow,
     button: gtk::Button,
-    /// "Use existing copy": points the model to a folder where another program already has it
-    shared: gtk::Button,
-    shared_dir: RefCell<Option<std::path::PathBuf>>,
     progress: gtk::ProgressBar,
     active: Cell<bool>,
 }
@@ -35,24 +32,14 @@ impl Downloads {
             toasts: toasts.clone(),
             row: adw::ActionRow::builder().build(),
             button: button("Download"),
-            shared: button("Use existing copy"),
-            shared_dir: RefCell::default(),
             progress: gtk::ProgressBar::builder().valign(gtk::Align::Center).width_request(140).visible(false).build(),
             active: Cell::new(false),
         });
         d.row.add_suffix(&d.progress);
-        d.row.add_suffix(&d.shared);
         d.row.add_suffix(&d.button);
         d.row.set_subtitle_lines(0);
         let me = d.clone();
         d.button.connect_clicked(move |_| me.start());
-        let me = d.clone();
-        d.shared.connect_clicked(move |_| {
-            let dir = me.shared_dir.borrow().clone();
-            if let Some(dir) = dir {
-                me.form.set_model_dir(&dir.display().to_string()); // the change handler of the row saves and refreshes
-            }
-        });
         d.update();
         d
     }
@@ -71,18 +58,11 @@ impl Downloads {
         // A wrong own server path cannot be fixed by downloading: say so instead of offering a download that does nothing.
         self.button.set_sensitive(!ready && !missing_server && !self.active.get());
         // A complete copy that another program already has: offer it instead of a second download.
-        // Not during a download: it would go on into the old folder.
-        let offer_shared = !ready && !self.active.get() && cfg.stt_engine == "parakeet";
-        let shared = if offer_shared { parakeet::find_shared(&cfg.parakeet.model) } else { None };
-        self.shared.set_visible(shared.is_some());
-        *self.shared_dir.borrow_mut() = shared;
         self.row.set_title(what);
         self.row.set_subtitle(&if missing_server {
             format!("llama-server not found at {} - fix the path above", cfg.qwen.server_path.trim())
         } else if ready {
             format!("Ready in {}", cfg.selected_model_dir().display())
-        } else if self.shared_dir.borrow().is_some() {
-            "Not downloaded yet. The personal assistant already has this model: you can use its copy".to_string()
         } else {
             format!("Not downloaded yet. The model files go to {}", cfg.selected_model_dir().display())
         });
